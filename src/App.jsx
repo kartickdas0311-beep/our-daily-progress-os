@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useState } from 'react';
 import {
   CheckCircle2,
   Circle,
@@ -16,6 +16,7 @@ import {
   Sparkles,
   FileText,
   ChevronRight,
+  RefreshCw,
 } from 'lucide-react';
 
 const SUPABASE_URL = 'https://vawxhvhynjhkpaqlsfpv.supabase.co';
@@ -26,93 +27,25 @@ const USER_ACCOUNTS = {
     key: 'kartick',
     displayName: 'Kartick',
     email: 'kartickdas0311@gmail.com',
-    shortTag: 'K',
   },
   tisha: {
     key: 'tisha',
     displayName: 'Tisha',
     email: 'tishakahar03@gmail.com',
-    shortTag: 'T',
   },
 };
 
-const INITIAL_HABITS = [
-  {
-    id: 'h-1',
-    title: 'Morning Focus & Routine',
-    category: 'Discipline',
-    kartickDone: false,
-    tishaDone: false,
-    kartickNote: '',
-    tishaNote: '',
-  },
-  {
-    id: 'h-2',
-    title: 'Deep Study / Skill Practice',
-    category: 'Growth',
-    kartickDone: false,
-    tishaDone: false,
-    kartickNote: '',
-    tishaNote: '',
-  },
-  {
-    id: 'h-3',
-    title: 'Physical Movement / Walk',
-    category: 'Health',
-    kartickDone: false,
-    tishaDone: false,
-    kartickNote: '',
-    tishaNote: '',
-  },
-  {
-    id: 'h-4',
-    title: 'Night Reflection & Next-Day Plan',
-    category: 'Mindset',
-    kartickDone: false,
-    tishaDone: false,
-    kartickNote: '',
-    tishaNote: '',
-  },
-];
-
-const INITIAL_TASKS = [
-  {
-    id: 't-1',
-    title: 'Complete today’s priority study block',
-    owner: 'kartick',
-    completed: false,
-    notes: '',
-  },
-  {
-    id: 't-2',
-    title: 'Review daily notes and revise key topics',
-    owner: 'tisha',
-    completed: false,
-    notes: '',
-  },
-];
-
-const INITIAL_STUDY_LOGS = [
-  {
-    id: 's-1',
-    owner: 'kartick',
-    subject: 'Core Concepts & Practice',
-    topic: 'Solved practice questions and summarized notes',
-    minutes: 60,
-    date: new Date().toISOString().slice(0, 10),
-  },
-  {
-    id: 's-2',
-    owner: 'tisha',
-    subject: 'Reading & Revision',
-    topic: 'Reviewed chapters and highlighted key takeaways',
-    minutes: 50,
-    date: new Date().toISOString().slice(0, 10),
-  },
+const DEFAULT_HABITS = [
+  { id: 'h-1', title: 'Morning Focus & Routine', category: 'Discipline' },
+  { id: 'h-2', title: 'Deep Study / Skill Practice', category: 'Growth' },
+  { id: 'h-3', title: 'Physical Movement / Walk', category: 'Health' },
+  { id: 'h-4', title: 'Night Reflection & Next-Day Plan', category: 'Mindset' },
 ];
 
 function getTodayString() {
-  return new Date().toISOString().slice(0, 10);
+  const now = new Date();
+  const offset = now.getTimezoneOffset() * 60000;
+  return new Date(now.getTime() - offset).toISOString().slice(0, 10);
 }
 
 async function supabaseAuthSignIn(email, password) {
@@ -142,11 +75,17 @@ async function supabaseRestRequest(path, accessToken, options = {}) {
       ...(options.headers || {}),
     },
   });
-  if (!res.ok) {
-    const errText = await res.text();
-    throw new Error(errText || `Request failed (${res.status})`);
-  }
   const text = await res.text();
+  if (!res.ok) {
+    let message = text || `HTTP ${res.status}`;
+    try {
+      const parsed = JSON.parse(text);
+      message = parsed.message || parsed.error || message;
+    } catch {
+      // keep raw text
+    }
+    throw new Error(message);
+  }
   return text ? JSON.parse(text) : null;
 }
 
@@ -160,7 +99,7 @@ function resolveUserRole(email) {
 export default function App() {
   const [session, setSession] = useState(() => {
     try {
-      const saved = localStorage.getItem('dp_os_session_v1');
+      const saved = localStorage.getItem('dp_os_session_v2');
       return saved ? JSON.parse(saved) : null;
     } catch {
       return null;
@@ -173,12 +112,12 @@ export default function App() {
   const [authError, setAuthError] = useState('');
 
   const [activeTab, setActiveTab] = useState('dashboard');
-  const [syncStatus, setSyncStatus] = useState('Ready');
+  const [syncStatus, setSyncStatus] = useState('Connecting...');
   const [syncError, setSyncError] = useState('');
 
-  const [habits, setHabits] = useState(INITIAL_HABITS);
-  const [tasks, setTasks] = useState(INITIAL_TASKS);
-  const [studyLogs, setStudyLogs] = useState(INITIAL_STUDY_LOGS);
+  const [habits, setHabits] = useState([]);
+  const [tasks, setTasks] = useState([]);
+  const [studyLogs, setStudyLogs] = useState([]);
 
   const [newHabitTitle, setNewHabitTitle] = useState('');
   const [newHabitCategory, setNewHabitCategory] = useState('Routine');
@@ -200,89 +139,125 @@ export default function App() {
   const partnerUser =
     activeRole === 'kartick' ? USER_ACCOUNTS.tisha : USER_ACCOUNTS.kartick;
 
-  useEffect(() => {
-    if (!session?.access_token) return;
+  const loadCloudData = useCallback(
+    async (silent = false) => {
+      if (!session?.access_token) return;
+      if (!silent) setSyncStatus('Syncing...');
 
-    let cancelled = false;
-    async function loadCloudData() {
-      setSyncStatus('Syncing...');
-      setSyncError('');
       try {
-        const [habitRows, logRows, taskRows, studyRows] = await Promise.all([
-          supabaseRestRequest('habits?select=*&order=created_at.asc', session.access_token).catch(() => null),
-          supabaseRestRequest(
-            `habit_logs?select=*&log_date=eq.${getTodayString()}`,
-            session.access_token
-          ).catch(() => null),
-          supabaseRestRequest('daily_tasks?select=*&order=created_at.desc', session.access_token).catch(() => null),
-          supabaseRestRequest('study_logs?select=*&order=created_at.desc', session.access_token).catch(() => null),
-        ]);
+        let habitRows = await supabaseRestRequest(
+          'habits?select=*&order=created_at.asc',
+          session.access_token
+        );
 
-        if (cancelled) return;
-
-        if (Array.isArray(habitRows) && habitRows.length > 0) {
-          const logsByHabit = new Map();
-          if (Array.isArray(logRows)) {
-            for (const item of logRows) {
-              logsByHabit.set(item.habit_id, item);
-            }
-          }
-
-          setHabits(
-            habitRows.map((h) => {
-              const log = logsByHabit.get(h.id);
-              return {
+        // Seed default habits into Supabase once if table is empty
+        if (Array.isArray(habitRows) && habitRows.length === 0) {
+          await supabaseRestRequest('habits?on_conflict=id', session.access_token, {
+            method: 'POST',
+            headers: {
+              Prefer: 'resolution=ignore-duplicates,return=representation',
+            },
+            body: JSON.stringify(
+              DEFAULT_HABITS.map((h) => ({
                 id: h.id,
                 title: h.title,
-                category: h.category || 'Routine',
-                kartickDone: Boolean(log?.kartick_done),
-                tishaDone: Boolean(log?.tisha_done),
-                kartickNote: log?.kartick_note || '',
-                tishaNote: log?.tisha_note || '',
-              };
-            })
+                category: h.category,
+                created_by: session.user?.id || null,
+              }))
+            ),
+          });
+          habitRows = await supabaseRestRequest(
+            'habits?select=*&order=created_at.asc',
+            session.access_token
           );
         }
 
-        if (Array.isArray(taskRows) && taskRows.length > 0) {
-          setTasks(
-            taskRows.map((t) => ({
-              id: t.id,
-              title: t.title,
-              owner: t.owner_role === 'tisha' ? 'tisha' : 'kartick',
-              completed: Boolean(t.is_completed),
-              notes: t.notes || '',
-            }))
-          );
+        const today = getTodayString();
+        const [logRows, taskRows, studyRows] = await Promise.all([
+          supabaseRestRequest(
+            `habit_logs?select=*&log_date=eq.${today}`,
+            session.access_token
+          ),
+          supabaseRestRequest(
+            'daily_tasks?select=*&order=created_at.desc',
+            session.access_token
+          ),
+          supabaseRestRequest(
+            'study_logs?select=*&order=created_at.desc',
+            session.access_token
+          ),
+        ]);
+
+        const logsByHabit = new Map();
+        if (Array.isArray(logRows)) {
+          for (const item of logRows) {
+            logsByHabit.set(item.habit_id, item);
+          }
         }
 
-        if (Array.isArray(studyRows) && studyRows.length > 0) {
-          setStudyLogs(
-            studyRows.map((s) => ({
-              id: s.id,
-              owner: s.owner_role === 'tisha' ? 'tisha' : 'kartick',
-              subject: s.subject || 'Study',
-              topic: s.topic || '',
-              minutes: Number(s.minutes) || 0,
-              date: s.study_date || getTodayString(),
-            }))
-          );
-        }
+        setHabits(
+          (habitRows || []).map((h) => {
+            const log = logsByHabit.get(h.id);
+            return {
+              id: h.id,
+              title: h.title,
+              category: h.category || 'Routine',
+              kartickDone: Boolean(log?.kartick_done),
+              tishaDone: Boolean(log?.tisha_done),
+              kartickNote: log?.kartick_note || '',
+              tishaNote: log?.tisha_note || '',
+            };
+          })
+        );
+
+        setTasks(
+          (taskRows || []).map((t) => ({
+            id: t.id,
+            title: t.title,
+            owner: t.owner_role === 'tisha' ? 'tisha' : 'kartick',
+            completed: Boolean(t.is_completed),
+            notes: t.notes || '',
+          }))
+        );
+
+        setStudyLogs(
+          (studyRows || []).map((s) => ({
+            id: s.id,
+            owner: s.owner_role === 'tisha' ? 'tisha' : 'kartick',
+            subject: s.subject || 'Study',
+            topic: s.topic || '',
+            minutes: Number(s.minutes) || 0,
+            date: s.study_date || today,
+          }))
+        );
 
         setSyncStatus('Synced with Supabase');
+        setSyncError('');
       } catch (err) {
-        if (!cancelled) {
-          setSyncStatus('Local + Cloud Ready');
-          setSyncError(err.message || '');
+        const msg = err.message || 'Sync error';
+        setSyncStatus('Sync Error');
+        setSyncError(msg);
+        if (msg.toLowerCase().includes('jwt')) {
+          localStorage.removeItem('dp_os_session_v2');
+          setSession(null);
+          setAuthError('Session expired. Please sign in again.');
         }
       }
-    }
+    },
+    [session]
+  );
 
-    loadCloudData();
-    return () => {
-      cancelled = true;
-    };
-  }, [session]);
+  useEffect(() => {
+    if (!session?.access_token) return;
+    loadCloudData(false);
+
+    // Poll every 5 seconds for live updates across devices
+    const interval = setInterval(() => {
+      loadCloudData(true);
+    }, 5000);
+
+    return () => clearInterval(interval);
+  }, [session, loadCloudData]);
 
   async function handleLogin(e) {
     e.preventDefault();
@@ -291,10 +266,12 @@ export default function App() {
     try {
       const role = resolveUserRole(emailInput);
       if (!role) {
-        throw new Error('Use Kartick (kartickdas0311@gmail.com) or Tisha (tishakahar03@gmail.com).');
+        throw new Error(
+          'Use Kartick (kartickdas0311@gmail.com) or Tisha (tishakahar03@gmail.com).'
+        );
       }
       const authData = await supabaseAuthSignIn(emailInput.trim(), passwordInput);
-      localStorage.setItem('dp_os_session_v1', JSON.stringify(authData));
+      localStorage.setItem('dp_os_session_v2', JSON.stringify(authData));
       setSession(authData);
       setPasswordInput('');
     } catch (err) {
@@ -305,31 +282,55 @@ export default function App() {
   }
 
   function handleLogout() {
-    localStorage.removeItem('dp_os_session_v1');
+    localStorage.removeItem('dp_os_session_v2');
     setSession(null);
     setActiveTab('dashboard');
   }
 
   async function persistHabitLog(habit) {
     if (!session?.access_token) return;
+    setSyncStatus('Saving...');
     try {
-      await supabaseRestRequest('habit_logs?on_conflict=habit_id,log_date', session.access_token, {
-        method: 'POST',
-        headers: {
-          Prefer: 'resolution=merge-duplicates,return=representation',
-        },
-        body: JSON.stringify({
-          habit_id: habit.id,
-          log_date: getTodayString(),
-          kartick_done: habit.kartickDone,
-          tisha_done: habit.tishaDone,
-          kartick_note: habit.kartickNote,
-          tisha_note: habit.tishaNote,
-        }),
-      });
+      const today = getTodayString();
+      const existing = await supabaseRestRequest(
+        `habit_logs?select=id&habit_id=eq.${encodeURIComponent(habit.id)}&log_date=eq.${today}`,
+        session.access_token
+      );
+
+      if (Array.isArray(existing) && existing.length > 0) {
+        await supabaseRestRequest(
+          `habit_logs?habit_id=eq.${encodeURIComponent(habit.id)}&log_date=eq.${today}`,
+          session.access_token,
+          {
+            method: 'PATCH',
+            body: JSON.stringify({
+              kartick_done: habit.kartickDone,
+              tisha_done: habit.tishaDone,
+              kartick_note: habit.kartickNote,
+              tisha_note: habit.tishaNote,
+              updated_at: new Date().toISOString(),
+            }),
+          }
+        );
+      } else {
+        await supabaseRestRequest('habit_logs', session.access_token, {
+          method: 'POST',
+          body: JSON.stringify({
+            habit_id: habit.id,
+            log_date: today,
+            kartick_done: habit.kartickDone,
+            tisha_done: habit.tishaDone,
+            kartick_note: habit.kartickNote,
+            tisha_note: habit.tishaNote,
+          }),
+        });
+      }
+
       setSyncStatus('Synced with Supabase');
-    } catch {
-      setSyncStatus('Saved locally');
+      setSyncError('');
+    } catch (err) {
+      setSyncStatus('Save Failed');
+      setSyncError(err.message || 'Could not save habit');
     }
   }
 
@@ -353,23 +354,24 @@ export default function App() {
     }
   }
 
-  async function updateHabitNote(habitId, value) {
+  function handleNoteChange(habitId, value) {
     if (!activeRole) return;
-    let updatedHabit = null;
     setHabits((prev) =>
       prev.map((h) => {
         if (h.id !== habitId) return h;
-        const next = {
+        return {
           ...h,
           kartickNote: activeRole === 'kartick' ? value : h.kartickNote,
           tishaNote: activeRole === 'tisha' ? value : h.tishaNote,
         };
-        updatedHabit = next;
-        return next;
       })
     );
-    if (updatedHabit) {
-      await persistHabitLog(updatedHabit);
+  }
+
+  async function saveHabitNoteOnBlur(habitId) {
+    const target = habits.find((h) => h.id === habitId);
+    if (target) {
+      await persistHabitLog(target);
     }
   }
 
@@ -387,21 +389,23 @@ export default function App() {
     };
     setHabits((prev) => [...prev, created]);
     setNewHabitTitle('');
+    setSyncStatus('Saving...');
 
-    if (session?.access_token) {
-      try {
-        await supabaseRestRequest('habits', session.access_token, {
-          method: 'POST',
-          body: JSON.stringify({
-            id: created.id,
-            title: created.title,
-            category: created.category,
-            created_by: session.user.id,
-          }),
-        });
-      } catch {
-        // Keep local item if table schema differs slightly
-      }
+    try {
+      await supabaseRestRequest('habits', session.access_token, {
+        method: 'POST',
+        body: JSON.stringify({
+          id: created.id,
+          title: created.title,
+          category: created.category,
+          created_by: session.user?.id || null,
+        }),
+      });
+      setSyncStatus('Synced with Supabase');
+      setSyncError('');
+    } catch (err) {
+      setSyncStatus('Save Failed');
+      setSyncError(err.message || 'Could not add habit');
     }
   }
 
@@ -418,23 +422,25 @@ export default function App() {
     setTasks((prev) => [item, ...prev]);
     setNewTaskTitle('');
     setNewTaskNotes('');
+    setSyncStatus('Saving...');
 
-    if (session?.access_token) {
-      try {
-        await supabaseRestRequest('daily_tasks', session.access_token, {
-          method: 'POST',
-          body: JSON.stringify({
-            id: item.id,
-            title: item.title,
-            owner_role: item.owner,
-            is_completed: false,
-            notes: item.notes,
-            user_id: session.user.id,
-          }),
-        });
-      } catch {
-        // Keep local state
-      }
+    try {
+      await supabaseRestRequest('daily_tasks', session.access_token, {
+        method: 'POST',
+        body: JSON.stringify({
+          id: item.id,
+          title: item.title,
+          owner_role: item.owner,
+          is_completed: false,
+          notes: item.notes,
+          user_id: session.user?.id || null,
+        }),
+      });
+      setSyncStatus('Synced with Supabase');
+      setSyncError('');
+    } catch (err) {
+      setSyncStatus('Save Failed');
+      setSyncError(err.message || 'Could not add task');
     }
   }
 
@@ -447,16 +453,22 @@ export default function App() {
     setTasks((prev) =>
       prev.map((t) => (t.id === taskId ? { ...t, completed: nextCompleted } : t))
     );
+    setSyncStatus('Saving...');
 
-    if (session?.access_token) {
-      try {
-        await supabaseRestRequest(`daily_tasks?id=eq.${encodeURIComponent(taskId)}`, session.access_token, {
+    try {
+      await supabaseRestRequest(
+        `daily_tasks?id=eq.${encodeURIComponent(taskId)}`,
+        session.access_token,
+        {
           method: 'PATCH',
           body: JSON.stringify({ is_completed: nextCompleted }),
-        });
-      } catch {
-        // Keep local state
-      }
+        }
+      );
+      setSyncStatus('Synced with Supabase');
+      setSyncError('');
+    } catch (err) {
+      setSyncStatus('Save Failed');
+      setSyncError(err.message || 'Could not update task');
     }
   }
 
@@ -466,15 +478,21 @@ export default function App() {
     if (!target || target.owner !== activeRole) return;
 
     setTasks((prev) => prev.filter((t) => t.id !== taskId));
+    setSyncStatus('Saving...');
 
-    if (session?.access_token) {
-      try {
-        await supabaseRestRequest(`daily_tasks?id=eq.${encodeURIComponent(taskId)}`, session.access_token, {
+    try {
+      await supabaseRestRequest(
+        `daily_tasks?id=eq.${encodeURIComponent(taskId)}`,
+        session.access_token,
+        {
           method: 'DELETE',
-        });
-      } catch {
-        // Keep local state
-      }
+        }
+      );
+      setSyncStatus('Synced with Supabase');
+      setSyncError('');
+    } catch (err) {
+      setSyncStatus('Save Failed');
+      setSyncError(err.message || 'Could not delete task');
     }
   }
 
@@ -494,24 +512,26 @@ export default function App() {
     setStudySubject('');
     setStudyTopic('');
     setStudyMinutes('45');
+    setSyncStatus('Saving...');
 
-    if (session?.access_token) {
-      try {
-        await supabaseRestRequest('study_logs', session.access_token, {
-          method: 'POST',
-          body: JSON.stringify({
-            id: entry.id,
-            owner_role: entry.owner,
-            subject: entry.subject,
-            topic: entry.topic,
-            minutes: entry.minutes,
-            study_date: entry.date,
-            user_id: session.user.id,
-          }),
-        });
-      } catch {
-        // Keep local state
-      }
+    try {
+      await supabaseRestRequest('study_logs', session.access_token, {
+        method: 'POST',
+        body: JSON.stringify({
+          id: entry.id,
+          owner_role: entry.owner,
+          subject: entry.subject,
+          topic: entry.topic,
+          minutes: entry.minutes,
+          study_date: entry.date,
+          user_id: session.user?.id || null,
+        }),
+      });
+      setSyncStatus('Synced with Supabase');
+      setSyncError('');
+    } catch (err) {
+      setSyncStatus('Save Failed');
+      setSyncError(err.message || 'Could not save study log');
     }
   }
 
@@ -659,15 +679,20 @@ export default function App() {
 
   return (
     <div className="min-h-screen bg-zinc-950 text-zinc-100 pb-24 sm:pb-10">
-      {/* Top Bar */}
       <header className="sticky top-0 z-30 border-b border-zinc-800/90 bg-zinc-950/95 backdrop-blur">
         <div className="max-w-5xl mx-auto px-4 py-3.5 flex items-center justify-between gap-3">
           <div>
-            <div className="flex items-center gap-2">
+            <div className="flex items-center gap-2 flex-wrap">
               <span className="text-[11px] uppercase tracking-[0.2em] text-zinc-400">
                 Our Daily Progress OS
               </span>
-              <span className="text-[11px] px-2 py-0.5 rounded-full border border-zinc-800 text-zinc-400">
+              <span
+                className={`text-[11px] px-2 py-0.5 rounded-full border ${
+                  syncError
+                    ? 'border-red-500/60 text-red-300'
+                    : 'border-zinc-800 text-zinc-400'
+                }`}
+              >
                 {syncStatus}
               </span>
             </div>
@@ -677,17 +702,27 @@ export default function App() {
             </p>
           </div>
 
-          <button
-            type="button"
-            onClick={handleLogout}
-            className="inline-flex items-center gap-1.5 px-3 py-2 rounded-xl border border-zinc-800 text-xs text-zinc-300 hover:bg-zinc-900 hover:text-white transition"
-          >
-            <LogOut className="w-3.5 h-3.5" />
-            <span>Sign out</span>
-          </button>
+          <div className="flex items-center gap-2">
+            <button
+              type="button"
+              onClick={() => loadCloudData(false)}
+              className="inline-flex items-center gap-1.5 px-3 py-2 rounded-xl border border-zinc-800 text-xs text-zinc-300 hover:bg-zinc-900 hover:text-white transition"
+              title="Sync now"
+            >
+              <RefreshCw className="w-3.5 h-3.5" />
+              <span className="hidden sm:inline">Sync</span>
+            </button>
+            <button
+              type="button"
+              onClick={handleLogout}
+              className="inline-flex items-center gap-1.5 px-3 py-2 rounded-xl border border-zinc-800 text-xs text-zinc-300 hover:bg-zinc-900 hover:text-white transition"
+            >
+              <LogOut className="w-3.5 h-3.5" />
+              <span>Sign out</span>
+            </button>
+          </div>
         </div>
 
-        {/* Desktop Nav */}
         <div className="hidden sm:block border-t border-zinc-900">
           <div className="max-w-5xl mx-auto px-4 flex gap-2 py-2">
             {[
@@ -720,17 +755,15 @@ export default function App() {
 
       {syncError && (
         <div className="max-w-5xl mx-auto px-4 pt-4">
-          <div className="rounded-xl border border-zinc-800 bg-zinc-900/70 px-4 py-2.5 text-xs text-zinc-300">
-            Sync note: {syncError}
+          <div className="rounded-xl border border-red-500/40 bg-zinc-900 px-4 py-2.5 text-xs text-red-200">
+            Database Error: {syncError}
           </div>
         </div>
       )}
 
       <main className="max-w-5xl mx-auto px-4 pt-6 space-y-6">
-        {/* DASHBOARD */}
         {activeTab === 'dashboard' && (
           <>
-            {/* Motivation Banner */}
             <section className="rounded-2xl border border-zinc-800 bg-zinc-900/60 p-5 sm:p-6">
               <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-4">
                 <div>
@@ -754,9 +787,7 @@ export default function App() {
               </div>
             </section>
 
-            {/* Side-by-Side Comparison */}
             <section className="grid grid-cols-1 md:grid-cols-2 gap-4">
-              {/* Kartick Card */}
               <div className="rounded-2xl border border-zinc-800 bg-zinc-900/50 p-5 space-y-4">
                 <div className="flex items-center justify-between">
                   <div className="flex items-center gap-2.5">
@@ -803,7 +834,6 @@ export default function App() {
                 </div>
               </div>
 
-              {/* Tisha Card */}
               <div className="rounded-2xl border border-zinc-800 bg-zinc-900/50 p-5 space-y-4">
                 <div className="flex items-center justify-between">
                   <div className="flex items-center gap-2.5">
@@ -851,7 +881,6 @@ export default function App() {
               </div>
             </section>
 
-            {/* Quick Jump */}
             <section className="grid grid-cols-1 sm:grid-cols-3 gap-3">
               <button
                 type="button"
@@ -892,7 +921,6 @@ export default function App() {
           </>
         )}
 
-        {/* SHARED HABITS */}
         {activeTab === 'habits' && (
           <section className="space-y-5">
             <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-2">
@@ -945,18 +973,14 @@ export default function App() {
                     key={habit.id}
                     className="rounded-2xl border border-zinc-800 bg-zinc-900/50 p-4 sm:p-5 space-y-4"
                   >
-                    <div className="flex flex-wrap items-center justify-between gap-2">
-                      <div>
-                        <span className="text-[11px] uppercase tracking-wider text-zinc-400">
-                          {habit.category}
-                        </span>
-                        <h3 className="text-base font-semibold text-white">{habit.title}</h3>
-                      </div>
+                    <div>
+                      <span className="text-[11px] uppercase tracking-wider text-zinc-400">
+                        {habit.category}
+                      </span>
+                      <h3 className="text-base font-semibold text-white">{habit.title}</h3>
                     </div>
 
-                    {/* Two Checkboxes + Two Topic/Description Boxes */}
                     <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
-                      {/* Kartick Box */}
                       <div
                         className={`rounded-xl border p-3.5 space-y-2.5 ${
                           canEditKartick
@@ -1000,14 +1024,14 @@ export default function App() {
                             rows={2}
                             disabled={!canEditKartick}
                             value={habit.kartickNote}
-                            onChange={(e) => updateHabitNote(habit.id, e.target.value)}
+                            onChange={(e) => handleNoteChange(habit.id, e.target.value)}
+                            onBlur={() => saveHabitNoteOnBlur(habit.id)}
                             placeholder="Write topic or key takeaway..."
                             className="w-full rounded-lg bg-zinc-900 border border-zinc-800 px-3 py-2 text-xs text-zinc-100 placeholder:text-zinc-600 focus:outline-none focus:border-zinc-500 disabled:cursor-not-allowed"
                           />
                         </div>
                       </div>
 
-                      {/* Tisha Box */}
                       <div
                         className={`rounded-xl border p-3.5 space-y-2.5 ${
                           canEditTisha
@@ -1051,7 +1075,8 @@ export default function App() {
                             rows={2}
                             disabled={!canEditTisha}
                             value={habit.tishaNote}
-                            onChange={(e) => updateHabitNote(habit.id, e.target.value)}
+                            onChange={(e) => handleNoteChange(habit.id, e.target.value)}
+                            onBlur={() => saveHabitNoteOnBlur(habit.id)}
                             placeholder="Write topic or key takeaway..."
                             className="w-full rounded-lg bg-zinc-900 border border-zinc-800 px-3 py-2 text-xs text-zinc-100 placeholder:text-zinc-600 focus:outline-none focus:border-zinc-500 disabled:cursor-not-allowed"
                           />
@@ -1065,7 +1090,6 @@ export default function App() {
           </section>
         )}
 
-        {/* DAILY TASKS */}
         {activeTab === 'tasks' && (
           <section className="space-y-5">
             <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-3">
@@ -1127,6 +1151,12 @@ export default function App() {
             </form>
 
             <div className="space-y-2.5">
+              {visibleTasks.length === 0 && (
+                <div className="rounded-2xl border border-zinc-800 bg-zinc-900/40 p-6 text-center text-xs text-zinc-400">
+                  No tasks yet. Add your first task above.
+                </div>
+              )}
+
               {visibleTasks.map((task) => {
                 const isOwner = task.owner === activeRole;
                 const ownerLabel = USER_ACCOUNTS[task.owner]?.displayName || task.owner;
@@ -1189,7 +1219,6 @@ export default function App() {
           </section>
         )}
 
-        {/* STUDY LOG */}
         {activeTab === 'study' && (
           <section className="space-y-5">
             <div>
@@ -1257,6 +1286,12 @@ export default function App() {
             </form>
 
             <div className="space-y-2.5">
+              {studyLogs.length === 0 && (
+                <div className="rounded-2xl border border-zinc-800 bg-zinc-900/40 p-6 text-center text-xs text-zinc-400">
+                  No study sessions logged yet. Add your first session above.
+                </div>
+              )}
+
               {studyLogs.map((log) => {
                 const ownerLabel = USER_ACCOUNTS[log.owner]?.displayName || log.owner;
                 return (
@@ -1287,7 +1322,6 @@ export default function App() {
         )}
       </main>
 
-      {/* Mobile Bottom Nav */}
       <nav className="sm:hidden fixed bottom-0 inset-x-0 z-30 border-t border-zinc-800 bg-zinc-950/95 backdrop-blur">
         <div className="grid grid-cols-4 py-1.5">
           {[
